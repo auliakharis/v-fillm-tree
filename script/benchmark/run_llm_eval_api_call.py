@@ -6,9 +6,9 @@ Runs LLM evaluation on two Q&A datasets:
   10q  — 10q/final_qa_dataset.json
          context: one spreadsheet row per company from 10q/financial_spreadsheet.json
 
-  90q  — output/synthetic/synthetic_questions.json (2-generate-questions.py; override with --questions-90q)
+  single  — output/synthetic/synthetic_questions.json (2-generate-questions.py; override with --questions-single)
          context: all yearly rows for the entity from output/synthetic/synthetic_company_data.json
-         (1-generate-data.py; override with --sheet-90q)
+         (1-generate-data.py; override with --sheet-single)
 
 For each question, a prompt is built:
   "You are a financial data assistant. Given the following financial sheets statements below
@@ -48,9 +48,9 @@ import json
 import os
 import re
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
-from random import choice, choices
 from enum import Enum, auto
 from typing import Any
 
@@ -67,10 +67,61 @@ class ModelSource(Enum):
     Apertus = auto()
     Together = auto()
     Firework = auto()
+    Local = auto()  # any OpenAI-compatible server, e.g. `vllm serve` on a GPU node
 
 MODEL_SOURCE = None
 
 _client = None
+_rpm: float | None = None  # client-side cap in requests per minute; None = no cap
+_base_url: str | None = None  # --base-url, for the Local provider
+_concurrency = 4               # --concurrency: multi-turn questions in flight at once
+_next_slot = 0.0           # time.monotonic() at which the next request may be sent
+RETRY_STATUS = {429, 500, 502, 503, 504}
+MAX_ATTEMPTS = 8
+
+
+def make_client():
+    if MODEL_SOURCE == ModelSource.Apertus:
+        return openai.AsyncClient(
+            api_key=os.environ.get("CSCS_SERVING_API"),
+            base_url="https://api.swissai.svc.cscs.ch/v1",
+        )
+    if MODEL_SOURCE == ModelSource.Local:
+        return openai.AsyncClient(api_key=os.environ.get("LOCAL_API_KEY", "EMPTY"), base_url=_base_url)
+    if MODEL_SOURCE == ModelSource.Together:
+        return AsyncTogether()
+    return AsyncFireworks()
+
+
+def run_async(coro):
+    """asyncio.run() with a fresh client: an async client is bound to the event loop that first
+    used it, so reusing one across asyncio.run() calls fails with 'Event loop is closed'."""
+    global _client, _next_slot
+    _client = make_client()
+    _next_slot = 0.0
+    return asyncio.run(coro)
+
+
+async def _chat(**kwargs):
+    """chat.completions.create, spaced to stay under _rpm and retried on rate-limit/server errors."""
+    global _next_slot
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        if _rpm:
+            now = time.monotonic()
+            wait = _next_slot - now
+            _next_slot = max(now, _next_slot) + 60.0 / _rpm
+            if wait > 0:
+                await asyncio.sleep(wait)
+        try:
+            return await _client.chat.completions.create(**kwargs)
+        except Exception as err:
+            status = getattr(err, "status_code", None)
+            if status not in RETRY_STATUS or attempt == MAX_ATTEMPTS:
+                raise
+            m = re.search(r"[Rr]etry after (\d+)", str(err))
+            delay = int(m.group(1)) + 1 if m else min(120, 5 * 2 ** (attempt - 1))
+            print(f"    HTTP {status}, retry {attempt}/{MAX_ATTEMPTS - 1} in {delay}s", flush=True)
+            await asyncio.sleep(delay)
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -82,10 +133,10 @@ BASE_DIR = BASE_DIR / "compiler_pipeline_adversarial"
 DATASET_10Q = BASE_DIR / "10q" / "final_qa_dataset.json"
 SHEET_10Q   = BASE_DIR / "10q" / "financial_spreadsheet.json"
 
-# 90q comes straight from the generator pipeline (script/generator-pipeline) output folder.
+# single comes straight from the generator pipeline (script/generator-pipeline) output folder.
 REPO_OUTPUT_DIR = Path(__file__).resolve().parents[2] / "output"
-DATASET_90Q = REPO_OUTPUT_DIR / "synthetic" / "synthetic_questions.json"
-SHEET_90Q   = REPO_OUTPUT_DIR / "synthetic" / "synthetic_company_data.json"
+DATASET_SINGLE = REPO_OUTPUT_DIR / "synthetic" / "synthetic_questions.json"
+SHEET_SINGLE   = REPO_OUTPUT_DIR / "synthetic" / "synthetic_company_data.json"
 DATASET_MT  = BASE_DIR.parent.parent /  "output_augmented.json"
 SHEET_MT    = BASE_DIR / "output" / "financial_spreadsheet.json"  # same synthetic companies
 DEFAULT_MODELS = ["swiss-ai/Apertus-70B-Instruct-2509",
@@ -110,7 +161,7 @@ def build_10q_sheet_lookup(sheet: list) -> dict:
     return {row["company_name"]: row for row in sheet}
 
 
-def build_90q_sheet_lookup(sheet: list) -> dict:
+def build_single_sheet_lookup(sheet: list) -> dict:
     """company_name -> list of rows (one per year), sorted by year."""
     lookup: dict = {}
     for row in sheet:
@@ -133,17 +184,40 @@ def sheet_to_text_10q(row: dict) -> str:
     return "\n".join(lines)
 
 
-def sheet_to_text_90q(rows: list) -> str:
-    """Format multiple annual rows for a company as a table-like text."""
+CONCEPT_METADATA_PATH = Path(__file__).resolve().parents[2] / "configs" / "concept_metadata.json"
+UNIT_LABELS = {"M_USD": "millions of USD", "ratio": "ratio", "M_shares": "millions of shares",
+               "USD": "USD", "count": "count"}
+
+
+def _load_field_units() -> dict:
+    """field -> human-readable unit, from configs/concept_metadata.json (empty if the file is missing)."""
+    try:
+        with open(CONCEPT_METADATA_PATH) as f:
+            define = json.load(f).get("define", {})
+    except FileNotFoundError:
+        return {}
+    return {k: UNIT_LABELS.get(v.get("unit"), v.get("unit")) for k, v in define.items() if v.get("unit")}
+
+
+FIELD_UNITS = _load_field_units()
+
+
+def sheet_to_text_single(rows: list) -> str:
+    """Format multiple annual rows for a company as a table-like text, each value labelled with its unit."""
     if not rows:
         return "(no data)"
     lines = []
+    company = None
     for row in rows:
+        if row.get("company_name") != company:
+            company = row.get("company_name")
+            lines.append(f"Company: {company}")
         year = row.get("year", "?")
         lines.append(f"  Year {year}:")
         for k, v in row.items():
             if k not in ("company_name", "year"):
-                lines.append(f"    {k}: {v}")
+                unit = FIELD_UNITS.get(k)
+                lines.append(f"    {k}: {v} ({unit})" if unit else f"    {k}: {v}")
     return "\n".join(lines)
 
 
@@ -259,7 +333,7 @@ def _sanitize_messages(messages: list) -> list:
 async def run_inference(model_name: str, prompt: str, max_new_tokens: int = 512) -> str:
     """Call the API with a single user prompt and return the response text."""
     if MODEL_SOURCE != ModelSource.Firework:
-        response = await _client.chat.completions.create(
+        response = await _chat(
             model=model_name,
             messages=[
                 {"role": "system", "content": "Do not show your thinking process. Output only the answer."},
@@ -269,7 +343,7 @@ async def run_inference(model_name: str, prompt: str, max_new_tokens: int = 512)
             extra_body={"chat_template_kwargs": {"enable_thinking": False}},
         )
     else:
-        response = await _client.chat.completions.create(
+        response = await _chat(
             model=model_name,
             messages=[
                 {"role": "system", "content": "Do not show your thinking process. Output only the answer."},
@@ -282,7 +356,7 @@ async def run_inference(model_name: str, prompt: str, max_new_tokens: int = 512)
 
 async def run_multiturn_inference(model_name: str, messages: list, max_new_tokens: int = 2048) -> str:
     """Call the API with a full conversation history and return the response text."""
-    response = await _client.chat.completions.create(
+    response = await _chat(
         model=model_name,
         messages=_sanitize_messages(messages),
         max_tokens=max_new_tokens,
@@ -372,20 +446,10 @@ async def run_one_10q_inference_question(i: int, max_new_tokens: int, model_name
 
 
 def get_sheets(entity: str, sheet_lookup: dict) -> list:
-    from random import choices
-    # randomly select up 5 five entities, in addition to the given one
-    entities = choices(list(sheet_lookup.keys()), k=5)
-    entities = set(entities)
-    entities.add(entity)
-    while len(entities) < 5:
-        entities.add(choice(list(sheet_lookup.keys())))
-    sheets = []
-    for entity in entities:
-        sheet = sheet_lookup.get(entity)
-        sheets += sheet
-    return sheets
+    """The asked-about company's yearly rows only, so single-pass and multi-turn prompts carry the same data."""
+    return sheet_lookup.get(entity) or []
 
-async def evaluate_90q(
+async def evaluate_single(
     questions: list,
     sheet_lookup: dict,
     model_name: str,
@@ -393,14 +457,14 @@ async def evaluate_90q(
     tol: float,
     max_new_tokens: int = 2048,
 ) -> list:
-    """Evaluate on 90-question dataset. Returns per-question result dicts."""
+    """Evaluate on single-pass dataset. Returns per-question result dicts."""
     results = []
     subset = questions[:limit] if limit else questions
     sem = asyncio.Semaphore(10)
 
     async def run_one(i, q):
         async with sem:
-            return await ask_one_90q_question(i, max_new_tokens, model_name, q, sheet_lookup, subset, tol)
+            return await ask_one_single_question(i, max_new_tokens, model_name, q, sheet_lookup, subset, tol)
 
     tasks = [
         asyncio.create_task(run_one(i, q))
@@ -411,7 +475,7 @@ async def evaluate_90q(
     return results
 
 
-async def ask_one_90q_question(i: int, max_new_tokens: int, model_name: str, q, sheet_lookup: dict,
+async def ask_one_single_question(i: int, max_new_tokens: int, model_name: str, q, sheet_lookup: dict,
                                subset: list[Any] | list, tol: float):
     entity = q.get("entity") or q.get("leaf_1_entity", "")
     question_text = q.get("question", "")
@@ -421,7 +485,7 @@ async def ask_one_90q_question(i: int, max_new_tokens: int, model_name: str, q, 
     if not sheet_rows:
         print(f"  [{i}/{len(subset)}] SKIP (no sheet for '{entity}')")
         return {
-            "source": "90q",
+            "source": "single",
             "id": q.get("id") or q.get("question_id"),
             "entity": entity,
             "depth": q.get("depth"),
@@ -433,7 +497,7 @@ async def ask_one_90q_question(i: int, max_new_tokens: int, model_name: str, q, 
             "skip": True,
         }
 
-    sheet_text = sheet_to_text_90q(sheet_rows)
+    sheet_text = sheet_to_text_single(sheet_rows)
     prompt = build_prompt(sheet_text, question_text)
 
     response = await run_inference(model_name, prompt, max_new_tokens)
@@ -445,7 +509,7 @@ async def ask_one_90q_question(i: int, max_new_tokens: int, model_name: str, q, 
         f"  [{i}/{len(subset)}] {status} | truth={float(ground_truth):.4f} pred={predicted} | {question_text[:60]}...")
 
     return {
-        "source": "90q",
+        "source": "single",
         "id": q.get("id") or q.get("question_id"),
         "entity": entity,
         "depth": q.get("depth"),
@@ -456,7 +520,20 @@ async def ask_one_90q_question(i: int, max_new_tokens: int, model_name: str, q, 
         "predicted": predicted,
         "correct": correct,
         "skip": False,
+        **question_meta(q, predicted, tol),
     }
+
+
+QUESTION_META = ("style", "pattern", "metric", "tier", "pair_id", "reference_answer")
+
+
+def question_meta(q: dict, predicted, tol: float) -> dict:
+    """Generator metadata carried into each result, for failure analysis. On counterfactual data,
+    matches_reference = the prediction equals the answer on the REAL numbers (answered from memory)."""
+    meta = {k: q.get(k) for k in QUESTION_META if q.get(k) not in (None, "")}
+    if "reference_answer" in meta:
+        meta["matches_reference"] = is_correct(predicted, meta["reference_answer"], tol)
+    return meta
 
 
 def gold_turn_message(q: dict, turn_index: int) -> str | None:
@@ -486,12 +563,11 @@ async def evaluate_multiturn(
     sequentially. The financial context is injected as a system message.
     Accuracy is measured on the final turn against q['answer'].
     """
-    results = []
     subset = [q for q in questions if not q.get("skipped")]
     if limit:
         subset = subset[:limit]
 
-    for i, q in enumerate(subset, 1):
+    async def run_one(i: int, q: dict) -> dict:
         qid = q.get("question_id")
         original_q = q.get("original_question", "")
         ground_truth = q.get("answer")
@@ -504,7 +580,7 @@ async def evaluate_multiturn(
         if company:
             sheet_rows = sheet_lookup.get(company)
             if sheet_rows:
-                sheet_text = sheet_to_text_90q(sheet_rows)
+                sheet_text = sheet_to_text_single(sheet_rows)
                 system_content = (
                     "You are a financial analyst. Answer using ONLY the data below. "
                     "No commentary.\n\n"
@@ -523,7 +599,7 @@ async def evaluate_multiturn(
 
         if company is None:
             print(f"  [{i}/{len(subset)}] SKIP (company not found in spreadsheet) | {original_q[:60]}...")
-            results.append({
+            return {
                 "source": "mt",
                 "history": "gold" if gold_history else "model",
                 "id": qid,
@@ -536,22 +612,18 @@ async def evaluate_multiturn(
                 "predicted": None,
                 "correct": False,
                 "skip": True,
-            })
-            continue
+            }
 
         # Replay conversation turn by turn
         history = [system_msg] if system_msg else []
         final_response = None
         turn_responses = []        # raw model output per turn
         turn_questions = []        # user question text per turn
-        turn_prompt_snapshots = [] # full messages list sent to the model at each turn
 
         for msg in q.get("messages", []):
             if msg["role"] == "user":
                 question_text = msg["content"].strip()
                 history.append({"role": "user", "content": question_text})
-                # Snapshot the full context sent to the model (copy before adding response)
-                turn_prompt_snapshots.append(list(history))
                 response = await run_multiturn_inference(model_name, history, max_new_tokens)
                 gold = gold_turn_message(q, len(turn_responses)) if gold_history else None
                 history.append({"role": "assistant", "content": gold or strip_thinking_tags(response)})
@@ -571,14 +643,12 @@ async def evaluate_multiturn(
             tr_gt = tr.get("ground_truth")
             tr_response = turn_responses[idx] if idx < len(turn_responses) else None
             tr_question = turn_questions[idx] if idx < len(turn_questions) else tr.get("question", "")
-            tr_prompt = turn_prompt_snapshots[idx] if idx < len(turn_prompt_snapshots) else []
             tr_pred = extract_number(tr_response) if tr_response else None
             tr_correct = is_correct(tr_pred, tr_gt, tol)
             turn_correctness.append({
                 "turn_number": tr.get("turn_number"),
                 "op": tr.get("op"),
                 "question": tr_question,
-                "prompt_messages": tr_prompt,  # full messages list sent to model at this turn
                 "ground_truth": tr_gt,
                 "predicted": tr_pred,
                 "llm_response": tr_response,
@@ -597,7 +667,7 @@ async def evaluate_multiturn(
         print(f"  [{i}/{len(subset)}] {status} | turns={num_turns} depth={depth}{failure_info} | "
               f"truth={gt_display} pred={predicted} | {original_q[:50]}...")
 
-        results.append({
+        return {
             "source": "mt",
             "history": "gold" if gold_history else "model",
             "id": qid,
@@ -613,9 +683,17 @@ async def evaluate_multiturn(
             "predicted": predicted,
             "correct": correct,
             "skip": False,
-        })
+            **question_meta(q, predicted, tol),
+        }
 
-    return results
+    # Questions are independent, so several run at once; turns within a question stay sequential.
+    sem = asyncio.Semaphore(_concurrency)
+
+    async def guarded(i: int, q: dict) -> dict:
+        async with sem:
+            return await run_one(i, q)
+
+    return list(await asyncio.gather(*(guarded(i, q) for i, q in enumerate(subset, 1))))
 
 
 # ---------------------------------------------------------------------------
@@ -641,9 +719,9 @@ def compute_accuracy(results: list) -> dict:
     }
 
 
-def print_summary(model_name: str, results_10q: list, results_90q: list, results_mt: list) -> None:
+def print_summary(model_name: str, results_10q: list, results_single: list, results_mt: list) -> None:
     acc10 = compute_accuracy(results_10q)
-    acc90 = compute_accuracy(results_90q)
+    acc90 = compute_accuracy(results_single)
     accmt = compute_accuracy(results_mt)
     total_eval = acc10["total"] + acc90["total"] + accmt["total"]
     total_correct = acc10["correct"] + acc90["correct"] + accmt["correct"]
@@ -653,7 +731,7 @@ def print_summary(model_name: str, results_10q: list, results_90q: list, results
     print(f"  Model: {model_name}")
     print(f"{'='*60}")
     print(f"  10-Q      : {acc10['correct']}/{acc10['total']}  accuracy = {acc10['accuracy']:.1%}  (skipped {acc10.get('skipped',0)})")
-    print(f"  90-Q      : {acc90['correct']}/{acc90['total']}  accuracy = {acc90['accuracy']:.1%}  (skipped {acc90.get('skipped',0)})")
+    print(f"  Single    : {acc90['correct']}/{acc90['total']}  accuracy = {acc90['accuracy']:.1%}  (skipped {acc90.get('skipped',0)})")
     print(f"  Multi-turn: {accmt['correct']}/{accmt['total']}  accuracy = {accmt['accuracy']:.1%}  (skipped {accmt.get('skipped',0)})")
 
     # Break down multi-turn accuracy by number of turns + failure origin
@@ -710,7 +788,7 @@ def save_csv(all_results: dict, path: Path, tol: float) -> None:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         for model_name, model_data in all_results.items():
-            for dataset_key in ("10q", "90q", "mt"):
+            for dataset_key in ("10q", "single", "mt"):
                 for r in model_data.get(dataset_key, []):
                     gt = r.get("ground_truth")
                     pred = r.get("predicted")
@@ -745,21 +823,25 @@ def save_csv(all_results: dict, path: Path, tol: float) -> None:
 # ---------------------------------------------------------------------------
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="LLM evaluation on 10-Q and 90-Q financial QA datasets")
+    parser = argparse.ArgumentParser(description="LLM evaluation on 10-Q and Single financial QA datasets")
     parser.add_argument(
         "--models", nargs="+", default=DEFAULT_MODELS,
         help="Model folder names under MODELS_DIR (default: Qwen3.5-4B Qwen3.5-9B)",
     )
     parser.add_argument(
         "--provider", type=str, default="Together",
-        help="Together, Fireworks, Apertus",
+        help="Together, Fireworks, Apertus, Local (OpenAI-compatible server at --base-url, e.g. vllm serve)",
+    )
+    parser.add_argument(
+        "--base-url", type=str, default="http://localhost:8000/v1",
+        help="Server URL for --provider Local (default: http://localhost:8000/v1)",
     )
     parser.add_argument(
         "--limit", type=int, default=None,
         help="Max questions per dataset per model (default: all)",
     )
     parser.add_argument(
-        "--tol", type=float, default=0.1,
+        "--tol", type=float, default=0.01,
         help="Relative tolerance for numeric correctness (default: 0.01 = 1%%)",
     )
     parser.add_argument(
@@ -776,18 +858,18 @@ def parse_args():
     )
     parser.add_argument(
         "--datasets", nargs="+",
-        choices=["10q", "90q", "mt", "multiturn-90q", "multiturn-10q"],
-        default=["10q", "90q", "mt"],
-        help="Which dataset(s) to evaluate. Use multiturn-90q or multiturn-10q to auto-generate "
+        choices=["10q", "single", "mt", "multiturn-single", "multiturn-10q", "90q", "multiturn-90q"],
+        default=["10q", "single", "mt"],
+        help="Which dataset(s) to evaluate. Use multiturn-single or multiturn-10q to auto-generate "
              "multi-turn chains from the source dataset (default: all)",
     )
     parser.add_argument(
-        "--questions-90q", type=Path, default=DATASET_90Q,
-        help=f"90q questions JSON from 2-generate-questions.py (default: {DATASET_90Q})",
+        "--questions-single", "--questions-90q", type=Path, default=DATASET_SINGLE,
+        help=f"single questions JSON from 2-generate-questions.py (default: {DATASET_SINGLE})",
     )
     parser.add_argument(
-        "--sheet-90q", type=Path, default=SHEET_90Q,
-        help=f"90q spreadsheet JSON from 1-generate-data.py (default: {SHEET_90Q})",
+        "--sheet-single", "--sheet-90q", type=Path, default=SHEET_SINGLE,
+        help=f"single spreadsheet JSON from 1-generate-data.py (default: {SHEET_SINGLE})",
     )
     parser.add_argument(
         "--questions-mt", type=Path, default=DATASET_MT,
@@ -803,7 +885,20 @@ def parse_args():
         help="Multi-turn: after each turn put the CORRECT answer in the history instead of the model's own, "
         "so every turn is scored independently (no error carried over from earlier turns)",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--concurrency", type=int, default=None,
+        help="Multi-turn questions evaluated at once (default: 32 for Local, 4 otherwise; the --rpm cap still applies)",
+    )
+    parser.add_argument(
+        "--rpm", type=float, default=None,
+        help="Max API requests per minute, shared by all requests of a run (default: 14 for Apertus, one under the "
+        "CSCS limit per key; no cap for other providers). 429 responses are retried either way",
+    )
+    args = parser.parse_args()
+    # "90q" was the old name of the single-pass dataset (from when it had 90 questions); still accepted.
+    legacy = {"90q": "single", "multiturn-90q": "multiturn-single"}
+    args.datasets = list(dict.fromkeys(legacy.get(d, d) for d in args.datasets))
+    return args
 
 
 def load_multiturn_generator():
@@ -821,7 +916,8 @@ def main():
     args = parse_args()
 
     global MODEL_SOURCE
-    global _client
+    global _rpm
+    global _base_url
 
     match args.provider:
         case "Together":
@@ -830,15 +926,15 @@ def main():
             MODEL_SOURCE = ModelSource.Firework
         case "Apertus":
             MODEL_SOURCE = ModelSource.Apertus
-    if MODEL_SOURCE == ModelSource.Apertus:
-        _client = openai.AsyncClient(
-            api_key=os.environ.get("CSCS_SERVING_API"),
-            base_url="https://api.swissai.svc.cscs.ch/v1",
-        )
-    elif MODEL_SOURCE == ModelSource.Together:
-        _client = AsyncTogether()
-    else:
-        _client = AsyncFireworks()
+        case "Local":
+            MODEL_SOURCE = ModelSource.Local
+        case _:
+            raise SystemExit(f"unknown --provider {args.provider!r}")
+    _base_url = args.base_url
+    global _concurrency
+    _concurrency = args.concurrency or (32 if MODEL_SOURCE == ModelSource.Local else 4)
+    # The client itself is created per asyncio.run() call, in run_async().
+    _rpm = args.rpm if args.rpm is not None else (14 if MODEL_SOURCE == ModelSource.Apertus else None)
 
     # Load datasets
     print("Loading datasets...")
@@ -849,15 +945,15 @@ def main():
     else:
         questions_10q, sheet_lookup_10q = [], {}
 
-    if "90q" in args.datasets or "multiturn-90q" in args.datasets:
-        questions_90q = load_json(args.questions_90q)
-        sheet_lookup_90q = build_90q_sheet_lookup(load_json(args.sheet_90q))
-        print(f"  90-Q questions: {args.questions_90q}")
-        print(f"  90-Q sheet:     {args.sheet_90q}")
-        if "90q" in args.datasets:
-            print(f"  90-Q: {len(questions_90q)} questions, {len(sheet_lookup_90q)} companies")
+    if "single" in args.datasets or "multiturn-single" in args.datasets:
+        questions_single = load_json(args.questions_single)
+        sheet_lookup_single = build_single_sheet_lookup(load_json(args.sheet_single))
+        print(f"  Single questions: {args.questions_single}")
+        print(f"  Single sheet:     {args.sheet_single}")
+        if "single" in args.datasets:
+            print(f"  Single: {len(questions_single)} questions, {len(sheet_lookup_single)} companies")
     else:
-        questions_90q, sheet_lookup_90q = [], {}
+        questions_single, sheet_lookup_single = [], {}
 
     if "10q" in args.datasets or "multiturn-10q" in args.datasets:
         if not questions_10q:
@@ -868,17 +964,17 @@ def main():
 
     if "mt" in args.datasets:
         questions_mt = load_json(args.questions_mt)
-        sheet_lookup_mt = build_90q_sheet_lookup(load_json(args.sheet_mt))
+        sheet_lookup_mt = build_single_sheet_lookup(load_json(args.sheet_mt))
         non_skipped = sum(1 for q in questions_mt if not q.get("skipped"))
         print(f"  Multi-turn: {len(questions_mt)} total, {non_skipped} non-skipped, {len(sheet_lookup_mt)} companies")
 
-    elif "multiturn-90q" in args.datasets:
-        print(f"  Generating multi-turn chains from {len(questions_90q)} 90q questions...")
+    elif "multiturn-single" in args.datasets:
+        print(f"  Generating multi-turn chains from {len(questions_single)} single questions...")
         generate_multiturn = load_multiturn_generator()
-        questions_mt = generate_multiturn(questions_90q)
-        sheet_lookup_mt = sheet_lookup_90q
+        questions_mt = generate_multiturn(questions_single)
+        sheet_lookup_mt = sheet_lookup_single
         ts_now = datetime.now().strftime("%Y%m%d_%H%M%S")
-        mt_cache = Path("output_llm") / f"mt_from_90q_{ts_now}.json"
+        mt_cache = Path("output_llm") / f"mt_from_single_{ts_now}.json"
         mt_cache.parent.mkdir(parents=True, exist_ok=True)
         with open(mt_cache, "w") as f:
             json.dump(questions_mt, f, indent=2)
@@ -889,7 +985,7 @@ def main():
         print(f"  Generating multi-turn chains from {len(questions_10q)} 10q questions...")
         generate_multiturn = load_multiturn_generator()
         questions_mt = generate_multiturn(questions_10q)
-        # wrap single-row dicts in a list so sheet_to_text_90q works
+        # wrap single-row dicts in a list so sheet_to_text_single works
         sheet_lookup_mt = {k: [v] for k, v in sheet_lookup_10q.items()}
         ts_now = datetime.now().strftime("%Y%m%d_%H%M%S")
         mt_cache = Path("output_llm") / f"mt_from_10q_{ts_now}.json"
@@ -901,80 +997,84 @@ def main():
 
     all_results = {}
 
+    # One timestamped JSON + CSV per run, rewritten after every model so a crash keeps what finished.
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    output_path = Path(args.output)
+    output_path = output_path.with_stem(f"{output_path.stem}_{ts}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    csv_path = Path(args.csv)
+    csv_path = csv_path.with_stem(f"{csv_path.stem}_{ts}")
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+
     for model_name in args.models:
         print(f"\n{'='*60}")
         print(f"  Evaluating model: {model_name}")
         print(f"{'='*60}")
 
-        if "10q" in args.datasets:
-            print(f"\n-- 10-Q evaluation ({args.limit or len(questions_10q)} questions) --")
-            results_10q = evaluate_10q(
-                questions_10q, sheet_lookup_10q, model_name,
-                limit=args.limit, tol=args.tol, max_new_tokens=args.max_new_tokens,
-            )
-        else:
-            results_10q = []
+        try:
+            if "10q" in args.datasets:
+                print(f"\n-- 10-Q evaluation ({args.limit or len(questions_10q)} questions) --")
+                results_10q = run_async(evaluate_10q(
+                    questions_10q, sheet_lookup_10q, model_name,
+                    limit=args.limit, tol=args.tol, max_new_tokens=args.max_new_tokens,
+                ))
+            else:
+                results_10q = []
 
-        if "90q" in args.datasets:
-            print(f"\n-- 90-Q evaluation ({args.limit or len(questions_90q)} questions) --")
-            results_90q = asyncio.run(evaluate_90q(
-                questions_90q, sheet_lookup_90q, model_name,
-                limit=args.limit, tol=args.tol, max_new_tokens=args.max_new_tokens,
-            ))
-        else:
-            results_90q = []
+            if "single" in args.datasets:
+                print(f"\n-- Single evaluation ({args.limit or len(questions_single)} questions) --")
+                results_single = run_async(evaluate_single(
+                    questions_single, sheet_lookup_single, model_name,
+                    limit=args.limit, tol=args.tol, max_new_tokens=args.max_new_tokens,
+                ))
+            else:
+                results_single = []
 
-        if questions_mt:
-            non_skipped = sum(1 for q in questions_mt if not q.get("skipped"))
-            print(f"\n-- Multi-turn evaluation ({args.limit or non_skipped} questions) --")
-            results_mt = asyncio.run(evaluate_multiturn(
-                questions_mt, sheet_lookup_mt, model_name,
-                limit=args.limit, tol=args.tol, max_new_tokens=args.max_new_tokens,
-                gold_history=args.gold_history,
-            ))
-        else:
-            results_mt = []
+            if questions_mt:
+                non_skipped = sum(1 for q in questions_mt if not q.get("skipped"))
+                print(f"\n-- Multi-turn evaluation ({args.limit or non_skipped} questions) --")
+                results_mt = run_async(evaluate_multiturn(
+                    questions_mt, sheet_lookup_mt, model_name,
+                    limit=args.limit, tol=args.tol, max_new_tokens=args.max_new_tokens,
+                    gold_history=args.gold_history,
+                ))
+            else:
+                results_mt = []
+        except Exception as err:
+            # Retries are exhausted or the error is not retryable: record it and go on to the next model.
+            print(f"\n!! {model_name} failed: {type(err).__name__}: {err}", flush=True)
+            continue
 
-        print_summary(model_name, results_10q, results_90q, results_mt)
+        print_summary(model_name, results_10q, results_single, results_mt)
 
         all_results[model_name] = {
             "10q": results_10q,
-            "90q": results_90q,
+            "single": results_single,
             "mt": results_mt,
             "accuracy_10q": compute_accuracy(results_10q),
-            "accuracy_90q": compute_accuracy(results_90q),
+            "accuracy_single": compute_accuracy(results_single),
             "accuracy_mt": compute_accuracy(results_mt),
         }
 
-    # Save results
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_path = Path(args.output)
-    output_path = output_path.with_stem(f"{output_path.stem}_{ts}")
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(output_path, "w") as f:
-        json.dump(all_results, f, indent=2, default=str)
-    print(f"Results saved to {output_path}")
-
-    csv_path = Path(args.csv)
-    csv_path = csv_path.with_stem(f"{csv_path.stem}_{ts}")
-    csv_path.parent.mkdir(parents=True, exist_ok=True)
-    save_csv(all_results, csv_path, tol=args.tol)
-    print(f"CSV saved to {csv_path}")
+        with open(output_path, "w") as f:
+            json.dump(all_results, f, indent=2, default=str)
+        save_csv(all_results, csv_path, tol=args.tol)
+        print(f"Results so far saved to {output_path} and {csv_path}", flush=True)
 
     # Final comparison across models
     if len(all_results) > 1:
         print("\n=== Model Comparison ===")
-        print(f"{'Model':<20} {'10-Q Acc':>10} {'90-Q Acc':>10} {'MT Acc':>10} {'Overall':>10}")
+        print(f"{'Model':<20} {'10-Q Acc':>10} {'Single Acc':>10} {'MT Acc':>10} {'Overall':>10}")
         print("-" * 62)
         for m, r in all_results.items():
             a10 = r["accuracy_10q"]["accuracy"]
-            a90 = r["accuracy_90q"]["accuracy"]
+            a90 = r["accuracy_single"]["accuracy"]
             amt = r["accuracy_mt"]["accuracy"]
             t10 = r["accuracy_10q"]["total"]
-            t90 = r["accuracy_90q"]["total"]
+            t90 = r["accuracy_single"]["total"]
             tmt = r["accuracy_mt"]["total"]
             total = t10 + t90 + tmt
-            correct = r["accuracy_10q"]["correct"] + r["accuracy_90q"]["correct"] + r["accuracy_mt"]["correct"]
+            correct = r["accuracy_10q"]["correct"] + r["accuracy_single"]["correct"] + r["accuracy_mt"]["correct"]
             overall = correct / total if total else 0.0
             print(f"{m:<20} {a10:>10.1%} {a90:>10.1%} {amt:>10.1%} {overall:>10.1%}")
 

@@ -100,6 +100,26 @@ def main():
                 cells.append(pct(sum(r["correct"] for r in rs), len(rs)))
             print(f"| {m} | {src} | " + " | ".join(cells) + " |")
 
+    print("\n## Accuracy by expression depth (all datasets)\n")
+    print("Depth of the bound expression tree, named concepts counted expanded. Multi-turn rows use the depth of the "
+          "original question, not the number of turns.\n")
+    bins = [(0, 1), (2, 3), (4, 5), (6, 7), (8, 9), (10, 99)]
+    label = lambda lo, hi: f"{lo}+" if hi == 99 else f"{lo}-{hi}"
+    depth_of = lambda r: int(r["depth"]) if r.get("depth") is not None else None
+    used = [b for b in bins if any(b[0] <= (depth_of(r) or -1) <= b[1] for _, _, r in rows)]
+    print("| model | condition | " + " | ".join(f"depth {label(*b)}" for b in used) + " |")
+    print("|---|---|" + "---|" * len(used))
+    for m in models:
+        for c in conds:
+            rs = [r for (mm, _, cc), lst in by.items() if mm == m and cc == c for r in lst]
+            if not rs:
+                continue
+            cells = []
+            for lo, hi in used:
+                sel = [r for r in rs if depth_of(r) is not None and lo <= depth_of(r) <= hi]
+                cells.append(pct(sum(r["correct"] for r in sel), len(sel)))
+            print(f"| {m} | {c} | " + " | ".join(cells) + " |")
+
     print("\n## Error types of wrong answers\n")
     for m in models:
         for src in ("single", "mt"):

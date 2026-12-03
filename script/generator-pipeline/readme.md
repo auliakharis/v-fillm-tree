@@ -49,17 +49,56 @@ Outputs in `output/synthetic/`:
 | `synthetic_company_data.csv` | `1-generate-data.py` | `2-generate-questions.py` |
 | `synthetic_company_data.json` | `1-generate-data.py` | benchmark (spreadsheet context given to the LLM) |
 | `schema.json`, `atoms.json` | `1-generate-data.py` | inspection; `tree.compile_tree_file` |
-| `synthetic_questions.csv` / `.json` (+ `_multiturn.json` in metrics mode) | `2-generate-questions.py` | benchmark (`90q` dataset) |
+| `synthetic_questions.csv` / `.json` + `_multiturn.json` | `2-generate-questions.py` | benchmark (`90q` dataset) |
 
 Same `--seed` gives the same output. Useful flags of `2-generate-questions.py`:
 
 - `--n` number of questions (default 90)
-- `--depth-min` / `--depth-max` expression depth range (default 1–4)
+- `--depth-min` / `--depth-max` expression depth range (default 1–7; each question draws its target depth evenly
+  from this range, and deep trees that do not fit the data are rejected, so the top depths are rare)
 - `--derived-prob-min` / `--derived-prob-max` how often named derived concepts (gross profit, net income, ...) appear
 - `--ratio-root-prob` share of questions asking for a ratio or growth rate instead of an amount (default 0.2)
 
 Then evaluate, e.g. `python script/benchmark/run_llm_eval.py --datasets 90q`
 (`--questions-90q` / `--sheet-90q` point it at other files).
+
+---
+
+## Random-tree questions for the benchmark (`--mode random`, the default)
+
+Random operator trees (sum, difference, ratio, product, growth, min / max over years) over spreadsheet values,
+with no financial meaning to lean on: a control next to the metric questions. Each question is about one company.
+Questions have `style` = `random` and `pattern` = the root operation (`derived` if the whole question is one named
+concept such as gross profit).
+
+The benchmark set: 90 questions per dataset, depth 1–7, seed 42, written next to the metric questions as
+`<ds>_random_questions.*` (so the metric files are not overwritten). Run from `script/generator-pipeline/`, on data
+that already exists (`run.sh --real` / `--counterfactual` would fetch and perturb the data again):
+
+```bash
+python 2-generate-questions.py --mode random --n 90 --seed 42 \
+    --csv ../../output/real/real_company_data.csv --output ../../output/real/real_random_questions.csv
+python 2-generate-questions.py --mode random --n 90 --seed 42 \
+    --csv ../../output/counterfactual/counterfactual_company_data.csv --reference-csv ../../output/real/real_company_data.csv \
+    --output ../../output/counterfactual/counterfactual_random_questions.csv
+python 2-generate-questions.py --mode random --n 90 --seed 42 \
+    --csv ../../output/synthetic/synthetic_company_data.csv --output ../../output/synthetic/synthetic_random_questions.csv
+```
+
+Same seed and the same spreadsheet layout give real and counterfactual the same trees, so the two sets pair up one-to-one;
+`--reference-csv` adds `reference_answer` (the answer on the real numbers), as in metrics mode.
+
+**Multi-turn version** (`<output>_multiturn.json`): the tree solved bottom-up, one turn per operator node, each worded
+with the same templates and with its own `ground_truth`, ending with the original question. A named concept is one turn
+(the question only names it too). `--turns leaves` adds a turn per spreadsheet value. About 40% of the questions are a
+single operation and so a single turn; the rest have 2–9 turns (up to ~19 on synthetic data).
+
+Why not deeper: the question text has no brackets, so past depth ~7 sentences like "difference between A and sum of B
+scaled by C and D" can be read more than one way, and turns near the top of the tree restate their whole subtree.
+
+Benchmark: `QSET=random sbatch script/benchmark/slurm_vllm_eval.sh` (or `QSET=random script/benchmark/run_full_grid.sh`)
+reads these files and writes results to `output_llm/full_random/<ds>/`;
+`python script/benchmark/analyze_results.py output_llm/full_random/*/eval_results_*.json` reports them.
 
 ---
 

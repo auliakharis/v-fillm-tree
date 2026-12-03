@@ -13,7 +13,9 @@ from core.metrics import MetricQuestion, MetricQuestionBuilder, load_metrics, sa
 from core.paths import CONCEPT_METADATA_FILE, METRICS_FILE, QUESTIONS_CSV, SPREADSHEET_CSV
 from core.question_renderer import QuestionRenderer
 from core.semantic_analyzer import SemanticAnalyzer
-from core.tree import Atom, BindEnv, DERIVED_CONCEPTS, Expr, SemanticError, Store
+from core.tree import (
+    Atom, BindEnv, DERIVED_CONCEPTS, DerivedExpr, Expr, Leaf, Literal, Node, SemanticError, Store,
+)
 
 T = TypeVar("T")
 
@@ -245,6 +247,71 @@ def generate_one(
     )
 
 
+def random_tree_steps(expr: Expr, include_lookups: bool) -> list[Expr]:
+    """Sub-expressions of a random tree in the order they can be computed (post-order).
+
+    Every operator node is a step. A named derived concept (gross profit, ...) is one step and is not opened up,
+    because the original question only names it too. Spreadsheet values are steps only with include_lookups.
+    """
+    if isinstance(expr, Leaf):
+        return [expr] if include_lookups else []
+    if isinstance(expr, Literal):
+        return []
+    if isinstance(expr, DerivedExpr):
+        return [expr]
+    assert isinstance(expr, Node)
+    return random_tree_steps(expr.left, include_lookups) + random_tree_steps(expr.right, include_lookups) + [expr]
+
+
+def random_multiturn_record(
+    *,
+    expr: Expr,
+    question: str,
+    answer: float,
+    render_seed: int,
+    analyzer: SemanticAnalyzer,
+    renderer: QuestionRenderer,
+    evaluator: Evaluator,
+    include_lookups: bool,
+    reference: Evaluator | None,
+) -> dict[str, Any]:
+    """--mode random: the question as a conversation, one turn per distinct intermediate value, then the
+    original question. Same record layout as MetricQuestionBuilder.multiturn_record."""
+    steps: list[Expr] = []
+    seen: set[str] = set()
+    for step in random_tree_steps(expr, include_lookups):
+        key = step.show_expr()
+        if key not in seen:
+            seen.add(key)
+            steps.append(step)
+    if not steps or steps[-1].show_expr() != expr.show_expr():
+        steps.append(expr)  # a bare spreadsheet value: the question itself is the only turn
+    turns: list[dict[str, Any]] = []
+    for number, step in enumerate(steps, start=1):
+        is_final = number == len(steps)
+        text = question if is_final else with_random_seed(
+            render_seed + number, renderer.render, analyzer.analyze(step)
+        )
+        turn = {
+            "turn_number": number,
+            "op": step.op.value if isinstance(step, Node) else step.name if isinstance(step, DerivedExpr) else "lookup",
+            "question": text,
+            "ground_truth": answer if is_final else evaluator.eval(step),
+            "is_final": is_final,
+        }
+        if reference is not None:
+            turn["reference_ground_truth"] = safe_eval(reference, step)
+        turns.append(turn)
+    return {
+        "original_question": question,
+        "answer": answer,
+        "depth": expr.expr_depth(),
+        "num_turns": len(turns),
+        "messages": [{"role": "user", "content": t["question"]} for t in turns],
+        "turns": turns,
+    }
+
+
 def generate_one_metric(
     *,
     master_rng: random.Random,
@@ -300,19 +367,19 @@ def main() -> None:
         "--turns",
         choices=["metrics", "leaves"],
         default="metrics",
-        help="--mode metrics: steps in <output>_multiturn.json. metrics = one turn per intermediate metric value; "
+        help="steps in <output>_multiturn.json. metrics = one turn per intermediate value (metric, or operator node in --mode random); "
         "leaves = also one turn per spreadsheet value read",
     )
     parser.add_argument(
         "--reference-csv",
         type=Path,
         default=None,
-        help="--mode metrics: a spreadsheet with the same rows as --csv (e.g. the real data behind a counterfactual "
+        help="a spreadsheet with the same rows as --csv (e.g. the real data behind a counterfactual "
         "one); adds reference_answer = the answer on that spreadsheet",
     )
     parser.add_argument("--n", type=int, default=90, help="Number of questions to generate (pairs with --style paired)")
     parser.add_argument("--depth-min", type=int, default=None, help="Minimum tree depth (default: 1, or 0 in metrics mode)")
-    parser.add_argument("--depth-max", type=int, default=None, help="Maximum tree depth (default: 4, or no limit in metrics mode)")
+    parser.add_argument("--depth-max", type=int, default=None, help="Maximum tree depth (default: 7, or no limit in metrics mode)")
     parser.add_argument(
         "--derived-prob-min", type=float, default=0.10, help="Minimum derived concept probability"
     )
@@ -336,7 +403,7 @@ def main() -> None:
     if args.depth_min is None:
         args.depth_min = 0 if args.mode == "metrics" else 1
     if args.depth_max is None:
-        args.depth_max = 100 if args.mode == "metrics" else 4
+        args.depth_max = 100 if args.mode == "metrics" else 7
     validate_args(args)
 
     output_path: Path = args.output
@@ -393,7 +460,14 @@ def main() -> None:
                 evaluator=evaluator,
                 renderer=renderer,
             )
-            variants = [(question, {})]
+            root_op = expr.op.value if isinstance(expr, Node) else "derived" if isinstance(expr, DerivedExpr) else "value"
+            variants = [(question, {"style": "random", "pattern": root_op, "pair_id": i,
+                                    "reference_answer": safe_eval(reference, expr) if reference else ""})]
+            record = random_multiturn_record(
+                expr=expr, question=question, answer=answer, render_seed=bind_seed, analyzer=analyzer,
+                renderer=renderer, evaluator=evaluator, include_lookups=args.turns == "leaves", reference=reference,
+            )
+            multiturn.append({"question_id": i, **record, **variants[0][1]})
         contains_derived = expr.contains_a_derived_concept()
         derived_count += contains_derived
         for question, metric_info in variants:

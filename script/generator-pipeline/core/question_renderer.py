@@ -85,7 +85,8 @@ class QuestionRenderer:
         category, tmpl = all_templates[int(random() * len(all_templates))]
 
         # Perform substitution
-        text = tmpl.format(phrase=phrase, copula=copula)
+        # "the {phrase}" + a phrase that starts with "the minimum of ..." would read "the the minimum of ..."
+        text = tmpl.format(phrase=phrase.removeprefix("the "), copula=copula)
 
         # Add punctuation
         punct_case = ["none", "space", "normal"][int(random() * 3)]
